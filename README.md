@@ -52,3 +52,5 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
 ```
+
+The CLI tests use temporary Unix sockets and desktop launchers. The recording test exercises the real capture and write delays, so the suite takes about a minute.
