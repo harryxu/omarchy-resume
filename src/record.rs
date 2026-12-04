@@ -53,17 +53,14 @@ fn layout_changed(line: &[u8]) -> bool {
 
 pub fn run(hyprland: &Hyprland, store: &Store, session: &Session) -> Result<()> {
     let (mode, mut last_written) = store.recorder_state(session)?;
-    if mode == Mode::ShutdownOnly {
-        return Ok(());
-    }
-    let mut events = hyprland.events()?;
+    let mut events = (mode == Mode::Continuous)
+        .then(|| hyprland.events())
+        .transpose()?;
     let notifications = Notifications::default();
-    let event_loop = EventLoop::new(events.fd(), &notifications)?;
-    let mut logind = report(Logind::attach(&event_loop));
-    if let Some(logind) = &mut logind {
-        report(logind.inhibit());
-    }
-    let mut scheduled = Some(Scheduled::capture());
+    let event_loop = EventLoop::new(events.as_ref().map(crate::hypr::Events::fd), &notifications)?;
+    let mut logind = Logind::attach(&event_loop)?;
+    report(logind.inhibit());
+    let mut scheduled = events.as_ref().map(|_| Scheduled::capture());
     let mut shutting_down = false;
     loop {
         event_loop.wait(
@@ -71,29 +68,30 @@ pub fn run(hyprland: &Hyprland, store: &Store, session: &Session) -> Result<()> 
                 .as_ref()
                 .map(|task| task.at.saturating_duration_since(Instant::now())),
         )?;
-        if let Some(active) = notifications.shutdown.take() {
+        if let Some(active) = notifications.shutdown.take()
+            && active != shutting_down
+        {
             shutting_down = active;
-            let logind = logind
-                .as_mut()
-                .expect("only an attached bus can signal shutdown");
             if active {
                 scheduled = None;
                 report(crate::capture_before_shutdown());
                 logind.release();
             } else {
-                report(store.resume_recording(session));
-                if let Some((_, layout)) = report(store.recorder_state(session)) {
-                    last_written = layout;
-                }
                 report(logind.inhibit());
-                scheduled = Some(Scheduled::capture());
+                if events.is_some() {
+                    if let Some((_, layout)) = report(store.recorder_state(session)) {
+                        last_written = layout;
+                    }
+                    scheduled = Some(Scheduled::capture());
+                }
             }
         }
         let due = scheduled
             .as_ref()
             .is_some_and(|task| task.at <= Instant::now());
         // Drain before running a due task so a competing window event can postpone it.
-        if (notifications.windows.replace(false) || due)
+        if let Some(events) = &mut events
+            && (notifications.windows.replace(false) || due)
             && events.drain(layout_changed)?
             && !shutting_down
         {
@@ -105,15 +103,14 @@ pub fn run(hyprland: &Hyprland, store: &Store, session: &Session) -> Result<()> 
         {
             match scheduled.take().unwrap().work {
                 Work::Capture => {
-                    if report(store.can_record(session)) == Some(true)
-                        && let Some(layout) = report(hyprland.capture())
+                    if let Some(layout) = report(hyprland.capture())
                         && last_written.as_ref() != Some(&layout)
                     {
                         scheduled = Some(Scheduled::write(layout));
                     }
                 }
                 Work::Write(layout) => {
-                    if let Some(Some(layout)) = report(store.persist(session, layout)) {
+                    if let Some(layout) = report(store.persist(session, layout)) {
                         last_written = Some(layout);
                     }
                 }

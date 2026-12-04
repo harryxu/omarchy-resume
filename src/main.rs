@@ -7,7 +7,7 @@ mod state;
 mod systemd;
 
 use hypr::Hyprland;
-use state::{Config, Mode, Session, Store};
+use state::{Config, Session, Store};
 use std::error::Error;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
@@ -33,16 +33,13 @@ fn session() -> Result<(Hyprland, Store, Session)> {
 fn start() -> Result<()> {
     let (hyprland, store, session) = session()?;
     let config = Config::load()?;
-    let (mode, layout) = store.begin(&session, config.mode)?;
-    if mode == Mode::Continuous {
-        let status = Command::new("systemctl")
-            .args(["--user", "start", "omarchy-resume.service"])
-            .status();
-        if let Some(status) = report(status)
-            && !status.success()
-        {
-            eprintln!("omarchy-resume: could not start the recording service");
-        }
+    let layout = store.begin(&session, config.mode)?;
+    if !Command::new("systemctl")
+        .args(["--user", "start", "omarchy-resume.service"])
+        .status()?
+        .success()
+    {
+        return Err("Could not start the recording service".into());
     }
     if let Some(layout) = layout {
         restore::run(&hyprland, &layout, &config)?;
@@ -74,13 +71,9 @@ pub fn capture_before_shutdown() -> Result<()> {
 }
 
 fn power(action: &str) -> Result<()> {
-    report(capture_before_shutdown());
-    let status = Command::new("omarchy").args(["system", action]).status();
-    if !status.as_ref().is_ok_and(|status| status.success()) {
-        if let Ok((_, store, session)) = session() {
-            report(store.resume_recording(&session));
-        }
-        return Err(format!("Omarchy could not {action}: {}", status?).into());
+    let status = Command::new("systemctl").arg(action).status()?;
+    if !status.success() {
+        return Err(format!("systemctl {action} failed: {status}").into());
     }
     Ok(())
 }
@@ -90,7 +83,7 @@ fn run() -> Result<()> {
     match arguments.first().map(String::as_str) {
         None | Some("-h" | "--help") => {
             println!(
-                "Omarchy Session Restore\n\nUsage: omarchy-resume <setup|start|reboot|shutdown>\n  setup     Enable session restore for the current user\n  start     Restore the preceding session and start recording if enabled\n  reboot    Save the current session and reboot through Omarchy\n  shutdown  Save the current session and power off through Omarchy"
+                "Omarchy Session Restore\n\nUsage: omarchy-resume <setup|start|reboot|shutdown>\n  setup     Enable session restore for the current user\n  start     Start the recorder and restore the preceding session\n  reboot    Request a reboot through systemd\n  shutdown  Request a poweroff through systemd"
             );
         }
         Some("--version") if arguments.len() == 1 => {
@@ -99,14 +92,14 @@ fn run() -> Result<()> {
         Some("setup") if arguments.len() == 1 => setup::run()?,
         Some("start") if arguments.len() == 1 => start()?,
         Some("reboot") if arguments.len() == 1 => power("reboot")?,
-        Some("shutdown" | "poweroff") if arguments.len() == 1 => power("shutdown")?,
+        Some("shutdown" | "poweroff") if arguments.len() == 1 => power("poweroff")?,
         Some("record") if arguments.len() == 1 => {
             let (hyprland, store, session) = session()?;
             record::run(&hyprland, &store, &session)?;
         }
         Some("capture-final") if arguments.len() == 1 => {
             let (hyprland, store, session) = session()?;
-            store.final_capture(&session, || hyprland.capture())?;
+            store.persist(&session, hyprland.capture()?)?;
         }
         _ => return Err("Invalid command. Run omarchy-resume --help".into()),
     }

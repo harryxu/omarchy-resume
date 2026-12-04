@@ -91,21 +91,23 @@ pub struct EventLoop<'a> {
 }
 
 impl<'a> EventLoop<'a> {
-    pub fn new(windows: RawFd, notifications: &'a Notifications) -> io::Result<Self> {
+    pub fn new(windows: Option<RawFd>, notifications: &'a Notifications) -> io::Result<Self> {
         let mut raw = null_mut();
         unsafe { check(sd_event_new(&mut raw))? };
         let event_loop = Self { raw, notifications };
         // A floating event source is owned by the event loop. The callback only
         // marks work as pending and never borrows the recorder's mutable state.
-        unsafe {
-            check(sd_event_add_io(
-                raw,
-                null_mut(),
-                windows,
-                libc::EPOLLIN as u32,
-                window_event,
-                notifications.data(),
-            ))?;
+        if let Some(windows) = windows {
+            unsafe {
+                check(sd_event_add_io(
+                    raw,
+                    null_mut(),
+                    windows,
+                    libc::EPOLLIN as u32,
+                    window_event,
+                    notifications.data(),
+                ))?;
+            }
         }
         Ok(event_loop)
     }

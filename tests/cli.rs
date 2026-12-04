@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -32,10 +32,9 @@ impl Desktop {
             "config/omarchy-resume/config.json",
             &format!(r#"{{"mode":"{mode}"}}"#),
         );
-        desktop.script("bin/systemctl", "exit 0");
         desktop.script(
-            "bin/omarchy",
-            "printf '%s\\n' \"$*\" >> \"$TEST_ROOT/power-commands\"",
+            "bin/systemctl",
+            "printf '%s\\n' \"$*\" >> \"$TEST_ROOT/systemctl-commands\"",
         );
         desktop
     }
@@ -53,7 +52,7 @@ impl Desktop {
 
     fn command(&self, subcommand: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_omarchy-resume"));
-        let bus = format!("unix:path={}", self.root.join("no-dbus").display());
+        let bus = self.bus_address();
         command
             .env_clear()
             .env("HOME", &self.root)
@@ -75,6 +74,14 @@ impl Desktop {
                 .env("OMARCHY_RESUME_TEST_BOOT_ID", self.root.join("boot-id"));
         }
         command
+    }
+
+    fn bus_address(&self) -> String {
+        format!("unix:path={}", self.root.join("dbus.sock").display())
+    }
+
+    fn snapshot(&self) -> PathBuf {
+        self.root.join("state/omarchy-resume/session.json")
     }
 
     fn run(&self, subcommand: &str) -> Output {
@@ -138,19 +145,44 @@ impl Drop for Desktop {
 }
 
 #[test]
-fn power_commands_proceed_when_the_session_snapshot_cannot_be_captured() {
-    for action in ["reboot", "shutdown"] {
-        let desktop = Desktop::new("shutdown-only");
-        desktop.run("start");
+fn power_commands_forward_to_systemctl_without_a_recorder() {
+    let desktop = Desktop::new("shutdown-only");
+    desktop.run("reboot");
+    desktop.run("shutdown");
 
-        let result = desktop.run(action);
+    assert_eq!(
+        fs::read_to_string(desktop.root.join("systemctl-commands")).unwrap(),
+        "reboot\npoweroff\n"
+    );
+    assert!(!desktop.root.join("state").exists());
+}
 
-        assert!(String::from_utf8_lossy(&result.stderr).contains("Final capture failed"));
-        assert_eq!(
-            fs::read_to_string(desktop.root.join("power-commands")).unwrap(),
-            format!("system {action}\n")
-        );
-    }
+#[test]
+fn setup_only_installs_the_recorder_and_startup_hook() {
+    let desktop = Desktop::new("shutdown-only");
+    desktop.run("setup");
+
+    assert!(
+        desktop
+            .root
+            .join("config/systemd/user/omarchy-resume.service")
+            .exists()
+    );
+    assert!(
+        desktop
+            .root
+            .join(".config/omarchy/hooks/post-boot.d/omarchy-resume")
+            .exists()
+    );
+    assert!(!desktop.root.join(".config/omarchy/extensions").exists());
+
+    let menu = ".config/omarchy/extensions/omarchy-menu.jsonc";
+    desktop.write(menu, r#"{"system.shutdown":{"action":"my-power-command"}}"#);
+    desktop.run("setup");
+    assert_eq!(
+        fs::read_to_string(desktop.root.join(menu)).unwrap(),
+        r#"{"system.shutdown":{"action":"my-power-command"}}"#
+    );
 }
 
 struct RunningCommand(Child);
@@ -185,6 +217,79 @@ impl Drop for RunningCommand {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+struct Logind {
+    service: RunningCommand,
+    _bus: RunningCommand,
+    report: PathBuf,
+}
+
+impl Logind {
+    fn start(desktop: &Desktop) -> Self {
+        desktop.write("logind.c", include_str!("fixtures/logind.c"));
+        let output = Command::new("cc")
+            .args(["logind.c", "-lsystemd", "-o", "logind"])
+            .current_dir(&desktop.root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let address = desktop.bus_address();
+        let bus = RunningCommand(
+            Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--address", &address])
+                .env("XDG_RUNTIME_DIR", &desktop.root)
+                .spawn()
+                .unwrap(),
+        );
+        wait_for(Duration::from_secs(5), "the private D-Bus socket", || {
+            desktop.root.join("dbus.sock").exists().then_some(())
+        });
+
+        let report = desktop.root.join("logind-report");
+        let service = RunningCommand(
+            Command::new(desktop.root.join("logind"))
+                .env("DBUS_SESSION_BUS_ADDRESS", address)
+                .stdin(Stdio::piped())
+                .stdout(File::create(&report).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let logind = Self {
+            service,
+            _bus: bus,
+            report,
+        };
+        logind.wait_for("ready", 1);
+        logind
+    }
+
+    fn wait_for(&self, message: &str, count: usize) {
+        wait_for(Duration::from_secs(5), message, || {
+            (fs::read_to_string(&self.report)
+                .unwrap()
+                .lines()
+                .filter(|line| *line == message)
+                .count()
+                >= count)
+                .then_some(())
+        });
+    }
+
+    fn prepare_for_shutdown(&mut self, active: bool) {
+        self.service
+            .0
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(if active { b"1" } else { b"0" })
+            .unwrap();
     }
 }
 
@@ -331,7 +436,15 @@ fn a_new_boot_restores_the_preceding_session_once_and_reuses_existing_windows() 
         ],
     );
     desktop.run("start");
-    desktop.run("reboot");
+    let mut logind = Logind::start(&desktop);
+    {
+        let _recorder = RunningCommand::start(&desktop, "record");
+        logind.wait_for("inhibited", 1);
+        logind.prepare_for_shutdown(true);
+        wait_for(Duration::from_secs(5), "shutdown snapshot", || {
+            desktop.snapshot().exists().then_some(())
+        });
+    }
     compositor.observed();
 
     desktop.use_boot_id("22222222-2222-4222-8222-222222222222\n");
@@ -380,10 +493,12 @@ fn a_new_boot_restores_the_preceding_session_once_and_reuses_existing_windows() 
 fn continuous_recording_restarts_capture_and_discards_a_pending_write_after_an_event() {
     let desktop = Desktop::new("continuous");
     let compositor = Compositor::new(&desktop, vec![window("editor", "0x101", 1, false)]);
-    let snapshot = desktop.root.join("state/omarchy-resume/session.json");
+    let snapshot = desktop.snapshot();
     desktop.run("start");
+    let mut logind = Logind::start(&desktop);
     let _recorder = RunningCommand::start(&desktop, "record");
     let mut events = compositor.open_events();
+    logind.wait_for("inhibited", 1);
 
     writeln!(events, "openwindow>>101,1,editor,Editor").unwrap();
     thread::sleep(Duration::from_secs(1));
@@ -420,4 +535,63 @@ fn continuous_recording_restarts_capture_and_discards_a_pending_write_after_an_e
     );
     let saved: Value = serde_json::from_str(&fs::read_to_string(snapshot).unwrap()).unwrap();
     assert_eq!(saved["layout"]["windows"][0]["workspace"], "5");
+
+    compositor.set_windows(vec![window("editor", "0x101", 6, false)]);
+    logind.prepare_for_shutdown(true);
+    wait_for(
+        Duration::from_secs(5),
+        "continuous mode final snapshot",
+        || {
+            let saved: Value = serde_json::from_slice(&fs::read(desktop.snapshot()).ok()?).ok()?;
+            (saved["layout"]["windows"][0]["workspace"] == "6").then_some(())
+        },
+    );
+}
+
+#[test]
+fn shutdown_only_waits_for_logind_and_captures_once_per_shutdown() {
+    let desktop = Desktop::new("shutdown-only");
+    let compositor = Compositor::new(&desktop, vec![window("editor", "0x101", 1, false)]);
+    let snapshot = desktop.snapshot();
+    desktop.run("start");
+    assert_eq!(
+        fs::read_to_string(desktop.root.join("systemctl-commands")).unwrap(),
+        "--user start omarchy-resume.service\n"
+    );
+    let mut logind = Logind::start(&desktop);
+    let _recorder = RunningCommand::start(&desktop, "record");
+    logind.wait_for("inhibited", 1);
+
+    // Wait past the normal capture delay to catch accidental background work.
+    thread::sleep(Duration::from_secs(11));
+    assert_eq!(
+        compositor.events.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(compositor.observed().is_empty());
+    assert!(!snapshot.exists());
+
+    logind.prepare_for_shutdown(true);
+    wait_for(Duration::from_secs(5), "shutdown-only snapshot", || {
+        snapshot.exists().then_some(())
+    });
+    let saved: Value = serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
+    assert_eq!(saved["layout"]["windows"][0]["workspace"], "1");
+
+    compositor.set_windows(vec![window("editor", "0x101", 4, false)]);
+    logind.prepare_for_shutdown(true);
+    logind.prepare_for_shutdown(false);
+    logind.wait_for("inhibited", 2);
+    assert_eq!(
+        compositor
+            .observed()
+            .iter()
+            .filter(|request| request.command == "j/clients")
+            .count(),
+        1
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(snapshot).unwrap()).unwrap(),
+        saved
+    );
 }

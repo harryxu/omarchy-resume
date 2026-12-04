@@ -26,7 +26,7 @@ A record of the applications with open windows and their window layout at a poin
 
 **Shutdown-only recording**
 
-A recording mode that takes a session snapshot immediately before applications close for an orderly shutdown or reboot.
+A recording mode that takes a session snapshot when logind announces an orderly shutdown or reboot.
 
 **Window layout**
 

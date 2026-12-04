@@ -62,8 +62,6 @@ impl Session {
 struct Active {
     session: Session,
     mode: Mode,
-    #[serde(default)]
-    final_until: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -109,13 +107,13 @@ impl Store {
         crate::report(read_optional(&self.0.join("session.json"))).flatten()
     }
 
-    pub fn begin(&self, session: &Session, mode: Mode) -> Result<(Mode, Option<Layout>)> {
+    pub fn begin(&self, session: &Session, mode: Mode) -> Result<Option<Layout>> {
         let _lock = self.lock()?;
         let previous = crate::report(self.active()).flatten();
         if let Some(active) = &previous
             && active.session == *session
         {
-            return Ok((active.mode, None));
+            return Ok(None);
         }
         let layout = self.snapshot().and_then(|snapshot| {
             let belongs_to_preceding_session = previous.is_some_and(|active| {
@@ -127,23 +125,21 @@ impl Store {
         self.write_active(&Active {
             session: session.clone(),
             mode,
-            final_until: 0,
         })?;
-        Ok((mode, layout))
+        Ok(layout)
     }
 
     pub fn recorder_state(&self, session: &Session) -> Result<(Mode, Option<Layout>)> {
         let _lock = self.lock()?;
         let active = self.require_active(session)?;
-        let layout = self.snapshot().and_then(|snapshot| {
-            (snapshot.session == *session && snapshot.version == 1).then_some(snapshot.layout)
-        });
+        let layout = if active.mode == Mode::Continuous {
+            self.snapshot().and_then(|snapshot| {
+                (snapshot.session == *session && snapshot.version == 1).then_some(snapshot.layout)
+            })
+        } else {
+            None
+        };
         Ok((active.mode, layout))
-    }
-
-    pub fn can_record(&self, session: &Session) -> Result<bool> {
-        let _lock = self.lock()?;
-        Ok(self.require_active(session)?.final_until <= monotonic_seconds()?)
     }
 
     fn require_active(&self, session: &Session) -> Result<Active> {
@@ -152,42 +148,10 @@ impl Store {
             .ok_or_else(|| "This Omarchy session has not started session restore".into())
     }
 
-    pub fn final_capture(
-        &self,
-        session: &Session,
-        capture: impl FnOnce() -> Result<Layout>,
-    ) -> Result<()> {
+    pub fn persist(&self, session: &Session, layout: Layout) -> Result<Layout> {
         let _lock = self.lock()?;
-        let mut active = self.require_active(session)?;
-        let now = monotonic_seconds()?;
-        if active.final_until > now {
-            return Ok(());
-        }
-        // Omarchy closes its windows before asking logind to shut down. Preserve the
-        // pre-close snapshot through that second path and the recorder's pending work.
-        active.final_until = now + 60;
-        self.write_active(&active)?;
-        self.write_if_changed(session, capture()?)?;
-        Ok(())
-    }
-
-    pub fn resume_recording(&self, session: &Session) -> Result<()> {
-        let _lock = self.lock()?;
-        let mut active = self.require_active(session)?;
-        if active.final_until != 0 {
-            active.final_until = 0;
-            self.write_active(&active)?;
-        }
-        Ok(())
-    }
-
-    pub fn persist(&self, session: &Session, layout: Layout) -> Result<Option<Layout>> {
-        let _lock = self.lock()?;
-        let active = self.require_active(session)?;
-        if active.final_until > monotonic_seconds()? {
-            return Ok(None);
-        }
-        self.write_if_changed(session, layout).map(Some)
+        self.require_active(session)?;
+        self.write_if_changed(session, layout)
     }
 
     fn write_active(&self, active: &Active) -> Result<()> {
@@ -209,17 +173,6 @@ impl Store {
         write_json(&self.0, "session.json", &snapshot)?;
         Ok(snapshot.layout)
     }
-}
-
-fn monotonic_seconds() -> io::Result<u64> {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(now.tv_sec as u64)
 }
 
 pub fn read_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -325,44 +278,18 @@ mod tests {
         let first = session("boot-one", "one");
         let second = session("boot-two", "two");
         let third = session("boot-three", "three");
-        assert!(store.begin(&first, Mode::Continuous).unwrap().1.is_none());
+        assert!(store.begin(&first, Mode::Continuous).unwrap().is_none());
         store.persist(&first, layout()).unwrap();
         assert_eq!(
-            store.begin(&second, Mode::ShutdownOnly).unwrap().1,
+            store.begin(&second, Mode::ShutdownOnly).unwrap(),
             Some(layout())
         );
+        assert!(store.begin(&second, Mode::Continuous).unwrap().is_none());
         assert_eq!(
-            store.begin(&second, Mode::Continuous).unwrap(),
+            store.recorder_state(&second).unwrap(),
             (Mode::ShutdownOnly, None)
         );
-        assert!(store.begin(&third, Mode::Continuous).unwrap().1.is_none());
-    }
-
-    #[test]
-    fn final_capture_survives_the_close_all_sequence() {
-        let fixture = Fixture::new("final");
-        let store = &fixture.0;
-        let previous = session("boot-one", "one");
-        store.begin(&previous, Mode::Continuous).unwrap();
-        store.final_capture(&previous, || Ok(layout())).unwrap();
-        assert!(
-            store
-                .persist(&previous, Layout::default())
-                .unwrap()
-                .is_none()
-        );
-        store
-            .final_capture(&previous, || {
-                panic!("The final snapshot was already captured")
-            })
-            .unwrap();
-        assert_eq!(
-            store
-                .begin(&session("boot-two", "two"), Mode::Continuous)
-                .unwrap()
-                .1,
-            Some(layout())
-        );
+        assert!(store.begin(&third, Mode::Continuous).unwrap().is_none());
     }
 
     #[test]
@@ -376,7 +303,6 @@ mod tests {
             store
                 .begin(&session("boot-one", "two"), Mode::Continuous)
                 .unwrap()
-                .1
                 .is_none()
         );
     }

@@ -11,7 +11,9 @@ cargo install --locked --path .
 "$HOME/.cargo/bin/omarchy-resume" setup
 ```
 
-Setup installs a user systemd unit, an Omarchy startup hook, and overrides for the Omarchy Reboot and Shutdown menu actions. Existing menu comments and unrelated entries are preserved. Setup stops if those two actions already have different user overrides. Session restore takes effect at the next Omarchy login. To start it in the current session, run `omarchy-resume start`.
+Setup installs a user systemd unit and an Omarchy startup hook. Session restore takes effect at the next Omarchy login. To start it in the current session, run `omarchy-resume start`.
+
+If an earlier version installed menu overrides, remove the `system.reboot` and `system.shutdown` entries that point to `omarchy-resume` from `~/.config/omarchy/extensions/omarchy-menu.jsonc` to restore the stock menu commands.
 
 ## Choose a recording mode
 
@@ -25,7 +27,11 @@ For shutdown-only recording, create `~/.config/omarchy-resume/config.json` with 
 }
 ```
 
-The shutdown-only mode has no resident recorder. Use the Omarchy power menu or `omarchy-resume reboot` and `omarchy-resume shutdown` so capture runs before applications exit. The continuous recorder also attempts a final capture for normal logind shutdowns, including a typical terminal `systemctl reboot`.
+Both modes run the same user service. In shutdown-only mode, it waits for logind without listening to window events or scheduling snapshots during normal desktop use. The final capture starts when logind sends `PrepareForShutdown`, such as during `systemctl reboot`, `systemctl poweroff`, or a power-key shutdown handled by logind.
+
+The stock Omarchy power menu can close applications before it asks logind to shut down. A snapshot taken through that path includes the windows still open when the signal arrives. Use `systemctl poweroff` or `systemctl reboot` to request shutdown or reboot directly. The previous `omarchy-resume shutdown` and `omarchy-resume reboot` commands forward to those systemd commands.
+
+To pause recording for the current session, run `systemctl --user stop omarchy-resume.service`. To keep it disabled at future logins, remove `~/.config/omarchy/hooks/post-boot.d/omarchy-resume` as well.
 
 ## Restore behavior
 
@@ -53,4 +59,4 @@ cargo test --locked
 cargo build --locked --release
 ```
 
-The CLI tests use temporary Unix sockets and desktop launchers. The recording test exercises the real capture and write delays, so the suite takes about a minute.
+The CLI tests use temporary Unix sockets, a private `dbus-daemon`, and test desktop launchers. The continuous recording test exercises the real capture and write delays, so the suite takes about a minute.

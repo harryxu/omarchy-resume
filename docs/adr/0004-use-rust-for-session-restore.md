@@ -8,7 +8,7 @@ Use stable Rust and Cargo for both recording modes and for restoration. Rust mat
 - Use Hyprland's Unix sockets for window events and snapshot queries. Apply saved placement through Hyprland's documented Lua dispatchers.
 - Serialize the session snapshot as one JSON file with Serde and `serde_json`. Write changes to a temporary file and atomically replace the previous snapshot.
 - Use GIO's `GDesktopAppInfo` in the one-shot restore path to launch desktop entries and invoke explicit new-window actions.
-- Run continuous recording as a systemd user service and use Omarchy's existing startup hook and power menu integration. Both recording modes share the capture and restore logic.
+- Run the recorder as a systemd user service started by the Omarchy startup hook. Both modes share the logind shutdown listener and capture and restore logic.
 
 ## Benchmark and acceptance
 
