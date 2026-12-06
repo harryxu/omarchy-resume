@@ -4,7 +4,13 @@ Reopen applications from the preceding Omarchy session. Restore workspace assign
 
 ## Install
 
-The first release targets Omarchy's Lua-based Hyprland 0.56 session. It uses stable Rust and Cargo to build, and the `systemd` and `glib2` packages at runtime.
+The first release targets Omarchy's Lua-based Hyprland 0.56 session and requires the `systemd` and `glib2` packages. Run this command from your Omarchy session to install the latest release for Linux amd64 or arm64 into `~/.local/bin` and run setup.
+
+```sh
+installer=$(curl -fsSL https://raw.githubusercontent.com/harryxu/omarchy-resume/master/install.sh) && sh -c "$installer"
+```
+
+To build and install from source with stable Rust and Cargo, run the following from the repository checkout.
 
 ```sh
 cargo install --locked --path .
@@ -18,6 +24,27 @@ At login, window restoration starts after the `post-boot` hook runs and Omarchy'
 The `start` command initializes session state before it starts the recorder. Use it from an Omarchy terminal after a fresh setup or when the service reports that the current session needs initialization. Run `omarchy-resume setup` after upgrading to refresh the generated unit.
 
 If an earlier version installed menu overrides, remove the `system.reboot` and `system.shutdown` entries that point to `omarchy-resume` from `~/.config/omarchy/extensions/omarchy-menu.jsonc` to restore the stock menu commands.
+
+## Uninstall
+
+Run these commands from your Omarchy session to stop the recorder and remove the startup hook and user service.
+
+```sh
+systemctl --user stop omarchy-resume.service
+rm -f -- "$HOME/.config/omarchy/hooks/post-boot.d/omarchy-resume" \
+  "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/omarchy-resume.service"
+systemctl --user daemon-reload
+```
+
+If you used the release installer, remove both binaries.
+
+```sh
+rm -f -- "$HOME/.local/bin/omarchy-resume" "$HOME/.local/bin/omarchy-resume-launcher"
+```
+
+If you installed from source with Cargo, run `cargo uninstall omarchy-resume`.
+
+To also remove your settings and saved session, delete the `omarchy-resume` subdirectories under `${XDG_CONFIG_HOME:-$HOME/.config}` and `${XDG_STATE_HOME:-$HOME/.local/state}`.
 
 ## Choose a recording mode
 
