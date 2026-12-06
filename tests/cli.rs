@@ -322,6 +322,7 @@ struct Compositor {
     events: UnixListener,
     requests: mpsc::Receiver<Request>,
     windows: Arc<Mutex<Vec<Value>>>,
+    startup_cover: Arc<Mutex<bool>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -335,6 +336,8 @@ impl Compositor {
         events.set_nonblocking(true).unwrap();
         let windows = Arc::new(Mutex::new(windows));
         let clients = Arc::clone(&windows);
+        let startup_cover = Arc::new(Mutex::new(false));
+        let cover = Arc::clone(&startup_cover);
         let (send, requests) = mpsc::channel();
         let thread = thread::spawn(move || {
             for connection in listener.incoming() {
@@ -353,6 +356,16 @@ impl Compositor {
                     }])
                     .to_string(),
                     "j/clients" => serde_json::to_string(&*clients.lock().unwrap()).unwrap(),
+                    "j/layers" => {
+                        let background = json!({"namespace": "omarchy-background"});
+                        let overlay = if *cover.lock().unwrap() {
+                            vec![background.clone()]
+                        } else {
+                            Vec::new()
+                        };
+                        json!({ "Test-1": { "levels": { "0": [background], "3": overlay } } })
+                            .to_string()
+                    }
                     request if request.starts_with("/eval ") => "ok".into(),
                     _ => panic!("unexpected Hyprland IPC request: {command}"),
                 };
@@ -365,6 +378,7 @@ impl Compositor {
             events,
             requests,
             windows,
+            startup_cover,
             thread: Some(thread),
         }
     }
@@ -469,7 +483,17 @@ fn a_new_boot_restores_the_preceding_session_once_and_reuses_existing_windows() 
     desktop.use_boot_id("22222222-2222-4222-8222-222222222222\n");
     let editor = window("editor", "0x201", 1, false);
     compositor.set_windows(vec![editor.clone()]);
+    *compositor.startup_cover.lock().unwrap() = true;
     let mut restore = RunningCommand::start(&desktop, "start");
+    for _ in 0..2 {
+        let request = compositor
+            .requests
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(request.command, "j/layers");
+        assert!(desktop.launches().is_empty());
+    }
+    *compositor.startup_cover.lock().unwrap() = false;
     let mut events = compositor.open_events();
     wait_for(Duration::from_secs(5), "viewer desktop launcher", || {
         desktop.launches().contains("viewer launch\n").then_some(())

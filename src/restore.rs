@@ -79,6 +79,7 @@ pub fn run(hyprland: &Hyprland, layout: &Layout, config: &Config) -> Result<()> 
     if layout.windows.is_empty() {
         return Ok(());
     }
+    hyprland.wait_for_startup_cover()?;
     let catalog = Catalog::load()?;
     let mut applications = BTreeMap::new();
     let mut unresolved = HashSet::new();

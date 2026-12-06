@@ -13,6 +13,8 @@ cargo install --locked --path .
 
 Setup installs a user systemd unit and an Omarchy startup hook. Session restore takes effect at the next Omarchy login. To start it in the current session, run `omarchy-resume start`.
 
+At login, window restoration starts after the `post-boot` hook runs and Omarchy's startup cover has disappeared. If the cover is still visible after 15 seconds of waiting, recovery is skipped for that login and the recorder continues running.
+
 The `start` command initializes session state before it starts the recorder. Use it from an Omarchy terminal after a fresh setup or when the service reports that the current session needs initialization. Run `omarchy-resume setup` after upgrading to refresh the generated unit.
 
 If an earlier version installed menu overrides, remove the `system.reboot` and `system.shutdown` entries that point to `omarchy-resume` from `~/.config/omarchy/extensions/omarchy-menu.jsonc` to restore the stock menu commands.

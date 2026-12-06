@@ -1,10 +1,11 @@
 use crate::Result;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Layout {
@@ -115,6 +116,16 @@ pub struct Hyprland {
     pub signature: String,
 }
 
+#[derive(Deserialize)]
+struct LayerSummary {
+    namespace: String,
+}
+
+#[derive(Deserialize)]
+struct MonitorLayers {
+    levels: HashMap<String, Vec<LayerSummary>>,
+}
+
 impl Hyprland {
     pub fn connect() -> Result<Self> {
         let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")?;
@@ -156,6 +167,29 @@ impl Hyprland {
 
     pub fn outputs(&self) -> Result<Vec<Output>> {
         self.query("j/monitors")
+    }
+
+    pub fn wait_for_startup_cover(&self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let monitors: HashMap<String, MonitorLayers> = self.query("j/layers")?;
+            // Omarchy uses the same namespace for its wallpaper on lower layers.
+            let covered = monitors.values().any(|monitor| {
+                monitor.levels.get("3").is_some_and(|overlay| {
+                    overlay
+                        .iter()
+                        .any(|layer| layer.namespace == "omarchy-background")
+                })
+            });
+            if !covered {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("Omarchy's startup cover did not disappear in time".into());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
     }
 
     pub fn capture(&self) -> Result<Layout> {
