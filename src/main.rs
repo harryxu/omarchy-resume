@@ -7,12 +7,14 @@ mod state;
 mod systemd;
 
 use hypr::Hyprland;
-use state::{Config, Session, Store};
+use state::{Config, Session, SessionNotInitialized, Store};
 use std::error::Error;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const SESSION_NOT_INITIALIZED_EXIT: u8 = 78;
 
 pub fn report<T, E: std::fmt::Display>(result: std::result::Result<T, E>) -> Option<T> {
     match result {
@@ -47,10 +49,11 @@ fn start() -> Result<()> {
     Ok(())
 }
 
-pub fn capture_before_shutdown() -> Result<()> {
+pub fn capture_before_shutdown(preserve_more_windows: bool) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut child = Command::new(std::env::current_exe()?)
         .arg("capture-final")
+        .args(preserve_more_windows.then_some("--preserve-more-windows"))
         .spawn()?;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -97,9 +100,12 @@ fn run() -> Result<()> {
             let (hyprland, store, session) = session()?;
             record::run(&hyprland, &store, &session)?;
         }
-        Some("capture-final") if arguments.len() == 1 => {
+        Some("capture-final")
+            if arguments.len() == 1
+                || matches!(arguments.as_slice(), [_, flag] if flag == "--preserve-more-windows") =>
+        {
             let (hyprland, store, session) = session()?;
-            store.persist(&session, hyprland.capture()?)?;
+            store.persist(&session, hyprland.capture()?, arguments.len() == 2)?;
         }
         _ => return Err("Invalid command. Run omarchy-resume --help".into()),
     }
@@ -107,9 +113,15 @@ fn run() -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    if report(run()).is_some() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("omarchy-resume: {error}");
+            if error.is::<SessionNotInitialized>() {
+                ExitCode::from(SESSION_NOT_INITIALIZED_EXIT)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
     }
 }

@@ -158,6 +158,25 @@ fn power_commands_forward_to_systemctl_without_a_recorder() {
 }
 
 #[test]
+fn recorder_requires_session_initialization_without_retrying() {
+    let desktop = Desktop::new("shutdown-only");
+    desktop.run("setup");
+    let result = desktop.command("record").output().unwrap();
+    assert_eq!(result.status.code(), Some(78));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("omarchy-resume start"));
+    let unit = fs::read_to_string(
+        desktop
+            .root
+            .join("config/systemd/user/omarchy-resume.service"),
+    )
+    .unwrap();
+    assert!(
+        unit.lines()
+            .any(|line| line == "RestartPreventExitStatus=78")
+    );
+}
+
+#[test]
 fn setup_only_installs_the_recorder_and_startup_hook() {
     let desktop = Desktop::new("shutdown-only");
     desktop.run("setup");
@@ -546,6 +565,32 @@ fn continuous_recording_restarts_capture_and_discards_a_pending_write_after_an_e
             (saved["layout"]["windows"][0]["workspace"] == "6").then_some(())
         },
     );
+}
+
+#[test]
+fn continuous_recording_keeps_the_checkpoint_when_shutdown_follows_window_closures() {
+    let desktop = Desktop::new("continuous");
+    let ghostty = window("ghostty", "0x101", 1, false);
+    let compositor = Compositor::new(
+        &desktop,
+        vec![ghostty.clone(), window("editor", "0x102", 2, false)],
+    );
+    desktop.run("start");
+    desktop.run("capture-final");
+    let saved = fs::read(desktop.snapshot()).unwrap();
+    compositor.observed();
+    let mut logind = Logind::start(&desktop);
+    let _recorder = RunningCommand::start(&desktop, "record");
+    let mut events = compositor.open_events();
+    logind.wait_for("inhibited", 1);
+
+    compositor.set_windows(vec![ghostty]);
+    writeln!(events, "closewindow>>102").unwrap();
+    logind.prepare_for_shutdown(true);
+    compositor.wait_for_capture();
+    logind.prepare_for_shutdown(false);
+    logind.wait_for("inhibited", 2);
+    assert_eq!(fs::read(desktop.snapshot()).unwrap(), saved);
 }
 
 #[test]

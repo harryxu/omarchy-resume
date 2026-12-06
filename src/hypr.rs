@@ -206,7 +206,7 @@ impl Events {
         self.socket.as_raw_fd()
     }
 
-    pub fn drain(&mut self, relevant: fn(&[u8]) -> bool) -> io::Result<bool> {
+    pub fn drain(&mut self, mut relevant: impl FnMut(&[u8]) -> bool) -> io::Result<bool> {
         let mut changed = false;
         let mut bytes = [0; 4096];
         for _ in 0..16 {
@@ -220,9 +220,9 @@ impl Events {
                 Ok(count) => {
                     self.partial.extend_from_slice(&bytes[..count]);
                     if let Some(last) = self.partial.iter().rposition(|byte| *byte == b'\n') {
-                        changed |= self.partial[..last]
-                            .split(|byte| *byte == b'\n')
-                            .any(relevant);
+                        for line in self.partial[..last].split(|byte| *byte == b'\n') {
+                            changed |= relevant(line);
+                        }
                         self.partial.drain(..=last);
                     }
                     if self.partial.len() > bytes.len() {

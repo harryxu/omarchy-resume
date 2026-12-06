@@ -73,6 +73,19 @@ struct Snapshot {
 
 pub struct Store(PathBuf);
 
+#[derive(Debug)]
+pub struct SessionNotInitialized;
+
+impl std::fmt::Display for SessionNotInitialized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Run omarchy-resume start from the current Omarchy session to initialize the recorder",
+        )
+    }
+}
+
+impl std::error::Error for SessionNotInitialized {}
+
 impl Store {
     pub fn open() -> Result<Self> {
         Self::at(xdg_directory("XDG_STATE_HOME", ".local/state")?)
@@ -145,25 +158,30 @@ impl Store {
     fn require_active(&self, session: &Session) -> Result<Active> {
         self.active()?
             .filter(|active| active.session == *session)
-            .ok_or_else(|| "This Omarchy session has not started session restore".into())
+            .ok_or_else(|| SessionNotInitialized.into())
     }
 
-    pub fn persist(&self, session: &Session, layout: Layout) -> Result<Layout> {
+    pub fn persist(
+        &self,
+        session: &Session,
+        layout: Layout,
+        preserve_more_windows: bool,
+    ) -> Result<Layout> {
         let _lock = self.lock()?;
         self.require_active(session)?;
-        self.write_if_changed(session, layout)
-    }
-
-    fn write_active(&self, active: &Active) -> Result<()> {
-        write_json(&self.0, "active.json", active)
-    }
-
-    fn write_if_changed(&self, session: &Session, layout: Layout) -> Result<Layout> {
-        let unchanged = self.snapshot().is_some_and(|snapshot| {
-            snapshot.version == 1 && snapshot.session == *session && snapshot.layout == layout
-        });
-        if unchanged {
-            return Ok(layout);
+        if let Some(saved) = self.snapshot()
+            && saved.version == 1
+            && saved.session == *session
+        {
+            if preserve_more_windows && saved.layout.windows.len() > layout.windows.len() {
+                eprintln!(
+                    "omarchy-resume: keeping the previous snapshot after recent window closures"
+                );
+                return Ok(saved.layout);
+            }
+            if saved.layout == layout {
+                return Ok(layout);
+            }
         }
         let snapshot = Snapshot {
             version: 1,
@@ -172,6 +190,10 @@ impl Store {
         };
         write_json(&self.0, "session.json", &snapshot)?;
         Ok(snapshot.layout)
+    }
+
+    fn write_active(&self, active: &Active) -> Result<()> {
+        write_json(&self.0, "active.json", active)
     }
 }
 
@@ -279,7 +301,7 @@ mod tests {
         let second = session("boot-two", "two");
         let third = session("boot-three", "three");
         assert!(store.begin(&first, Mode::Continuous).unwrap().is_none());
-        store.persist(&first, layout()).unwrap();
+        store.persist(&first, layout(), false).unwrap();
         assert_eq!(
             store.begin(&second, Mode::ShutdownOnly).unwrap(),
             Some(layout())
@@ -298,7 +320,7 @@ mod tests {
         let store = &fixture.0;
         let first = session("boot-one", "one");
         store.begin(&first, Mode::Continuous).unwrap();
-        store.persist(&first, layout()).unwrap();
+        store.persist(&first, layout(), false).unwrap();
         assert!(
             store
                 .begin(&session("boot-one", "two"), Mode::Continuous)

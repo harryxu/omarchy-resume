@@ -35,7 +35,8 @@ pub fn run() -> Result<()> {
         .join("user/omarchy-resume.service");
     let hook_contents = format!("{FILE_MARKER}exec {shell_path} start\n");
     let unit_contents = format!(
-        "{FILE_MARKER}[Unit]\nDescription=Omarchy Session Restore recorder\nPartOf=graphical-session.target\n\n[Service]\nType=exec\nExecStart=\"{systemd_path}\" record\nRestart=on-failure\nRestartSec=2s\n"
+        "{FILE_MARKER}[Unit]\nDescription=Omarchy Session Restore recorder\nPartOf=graphical-session.target\n\n[Service]\nType=exec\nExecStart=\"{systemd_path}\" record\nRestart=on-failure\nRestartPreventExitStatus={}\nRestartSec=2s\n",
+        crate::SESSION_NOT_INITIALIZED_EXIT
     );
     check_owned(&hook, &hook_contents)?;
     check_owned(&unit, &unit_contents)?;
