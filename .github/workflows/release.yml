@@ -1,0 +1,43 @@
+name: Release binaries
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  build-and-upload:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      ARCHIVE: omarchy-resume-linux-${{ matrix.arch }}.tar.gz
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsystemd-dev libglib2.0-dev
+          rustup toolchain install stable --profile minimal
+
+      - name: Build and package binaries
+        run: |
+          cargo +stable build --locked --release --bins
+          tar -czf "$ARCHIVE" -C target/release omarchy-resume omarchy-resume-launcher
+
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$GITHUB_REF_NAME" "$ARCHIVE"
